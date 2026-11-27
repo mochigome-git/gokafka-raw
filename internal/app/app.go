@@ -111,7 +111,7 @@ func StartKafkaApp(ctx context.Context, dbMgr *db.DBManager, cfg *config.Config,
 	// still open) before closing the reader. This must happen here, not
 	// above, both because kafkaSvc didn't exist yet up there, and because
 	// draining only makes sense after the read loop has actually stopped.
-	if kafkaSvc.WaitPending(15 * time.Second) {
+	if kafkaSvc.Shutdown(15 * time.Second) {
 		logger.Info("all pending Kafka jobs drained cleanly")
 	} else {
 		logger.Warn("timed out waiting for pending Kafka jobs to drain")

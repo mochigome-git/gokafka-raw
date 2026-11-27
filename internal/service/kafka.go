@@ -58,6 +58,19 @@ type KafkaService struct {
 	RealtimeCount        int32
 
 	pending sync.WaitGroup // tracks in-flight messages for graceful drain
+
+	// insertCtx is the context every DB insert runs under. It is NOT the
+	// consumer ctx: cancelling the consumer on SIGTERM must stop fetching,
+	// not abort the inserts already queued (that used to dead-letter them
+	// with "context canceled" and then commit their offsets). It is only
+	// cancelled by Shutdown when the drain deadline is exceeded.
+	insertCtx    context.Context
+	cancelInsert context.CancelFunc
+
+	commitStop       chan struct{} // closed to ask the committer for a final flush
+	commitStopOnce   sync.Once
+	committerDone    chan struct{} // closed by the committer when it exits
+	committerStarted chan struct{} // closed when StartConsumer launches the committer
 }
 
 type ProcessJob struct {
@@ -100,7 +113,12 @@ func NewKafkaService(dbMgr *db.DBManager, logger *zap.SugaredLogger, metricConfi
 		realtimeSem:  make(chan struct{}, realtimeWorkers),
 		eventSem:     make(chan struct{}, eventWorkers),
 		jobSem:       make(chan struct{}, jobWorkers),
+
+		commitStop:       make(chan struct{}),
+		committerDone:    make(chan struct{}),
+		committerStarted: make(chan struct{}),
 	}
+	s.insertCtx, s.cancelInsert = context.WithCancel(context.Background())
 
 	// Start JSON/Data workers
 	for range 10 {
@@ -152,6 +170,14 @@ func (s *KafkaService) runInsert(ctx context.Context, m kafka.Message, insertTyp
 		// Idempotent redelivery (retry/rebalance/restart already
 		// inserted this offset). Not a fresh insert — don't double-count
 		// stats — but also not a failure worth logging as one.
+		return false
+	}
+	if s.insertCtx.Err() != nil {
+		// Aborted by Shutdown after the drain deadline. The committer has
+		// already stopped, so this offset is not committed and Kafka will
+		// redeliver it — don't dead-letter a message that never failed.
+		s.Logger.Warnw("insert aborted at shutdown, will be redelivered",
+			"insert_type", insertType, "partition", m.Partition, "offset", m.Offset)
 		return false
 	}
 	s.Logger.Errorw("insert permanently failed — dead-lettering",
@@ -354,7 +380,11 @@ func (s *KafkaService) EnqueueMessage(ctx context.Context, m kafka.Message, stat
 			"partition", m.Partition, "offset", m.Offset)
 	}
 	wg := &sync.WaitGroup{}
-	s.processCh <- ProcessJob{Msg: m, Ctx: ctx, Stats: stats, Wg: wg}
+	// Count the message as pending BEFORE it is queued, so WaitPending
+	// also waits for messages still sitting in processCh (and Add never
+	// races a Wait that has already seen zero).
+	s.pending.Add(1)
+	s.processCh <- ProcessJob{Msg: m, Ctx: s.insertCtx, Stats: stats, Wg: wg}
 }
 
 func (s *KafkaService) consumeLoop(ctx context.Context, reader *kafka.Reader, stats *db.InsertStats) error {
@@ -383,9 +413,8 @@ func (s *KafkaService) consumeLoop(ctx context.Context, reader *kafka.Reader, st
 }
 
 // WaitPending blocks until all in-flight messages have finished their
-// fan-out inserts (or dead-lettered), or the timeout elapses. Call this
-// on shutdown BEFORE closing commitCh so the committer can flush the
-// final offsets.
+// fan-out inserts (or dead-lettered), or the timeout elapses. Shutdown
+// calls this before asking the committer for its final flush.
 func (s *KafkaService) WaitPending(timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
@@ -400,17 +429,41 @@ func (s *KafkaService) WaitPending(timeout time.Duration) bool {
 	}
 }
 
-// Shutdown drains in-flight work and flushes the last commits.
-// Call from your app's signal handler AFTER canceling the consumer ctx:
+// Shutdown drains in-flight work and flushes the last commits. Call it
+// AFTER the consumer loop has stopped and BEFORE closing the reader:
 //
 //	cancel()                      // stops FetchMessage
-//	svc.Shutdown(30*time.Second)  // drain inserts, flush commits
-func (s *KafkaService) Shutdown(timeout time.Duration) {
-	if ok := s.WaitPending(timeout); !ok {
-		s.Logger.Warnw("shutdown: timed out waiting for in-flight inserts — some offsets will redeliver on restart (safe: inserts are idempotent)")
+//	svc.Shutdown(15*time.Second)  // drain inserts, flush commits
+//	reader.Close()
+//
+// Returns true if every in-flight message finished before the timeout.
+// commitCh is never closed (late per-message goroutines may still send
+// on it), so the committer is stopped through commitStop instead.
+func (s *KafkaService) Shutdown(timeout time.Duration) bool {
+	drained := s.WaitPending(timeout)
+	if !drained {
+		s.Logger.Warnw("shutdown: timed out waiting for in-flight inserts — unfinished offsets will redeliver on restart")
 	}
-	close(s.commitCh) // committer does a final flush and exits
-	time.Sleep(500 * time.Millisecond)
+
+	// Final flush of every offset that is already safe to commit.
+	s.commitStopOnce.Do(func() { close(s.commitStop) })
+	select {
+	case <-s.committerStarted:
+		select {
+		case <-s.committerDone:
+		case <-time.After(10 * time.Second):
+			s.Logger.Warn("shutdown: timed out waiting for final offset commit")
+		}
+	default:
+		// committer never started (nil reader) — nothing to flush
+	}
+
+	if !drained {
+		// Committer is stopped, so aborting now can't commit an offset
+		// whose insert didn't happen. Lets the DB pool close promptly.
+		s.cancelInsert()
+	}
+	return drained
 }
 
 func (s *KafkaService) StartConsumer(ctx context.Context, reader *kafka.Reader, stats *db.InsertStats) {
@@ -422,6 +475,7 @@ func (s *KafkaService) StartConsumer(ctx context.Context, reader *kafka.Reader, 
 	// Single committer goroutine — the only writer to CommitMessages
 	// (CHANGED: removes the s.Reader data race and per-message commit
 	// RPCs). Depth logger makes backpressure stalls visible.
+	close(s.committerStarted)
 	go s.committer(reader)
 	s.StartDepthLogger(ctx, 30*time.Second)
 

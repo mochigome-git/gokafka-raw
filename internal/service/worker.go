@@ -33,7 +33,7 @@ func (s *KafkaService) processWorker() {
 	defer atomic.AddInt32(&s.activeProcessWorkers, -1)
 
 	for job := range s.processCh {
-		s.pending.Add(1)
+		// s.pending.Add(1) happens in EnqueueMessage, before queueing.
 		s.handleMessage(job)
 
 		// Per-message goroutine only WAITS and forwards the safe offset
@@ -64,6 +64,7 @@ func (s *KafkaService) processWorker() {
 // per-message commits used the consumer ctx, which cancels on shutdown
 // and caused redelivery of the whole last batch on every restart).
 func (s *KafkaService) committer(reader *kafka.Reader) {
+	defer close(s.committerDone)
 	const flushEvery = 1 * time.Second
 	latest := make(map[int]commitUpdate) // partition → highest safe
 
@@ -100,6 +101,19 @@ func (s *KafkaService) committer(reader *kafka.Reader) {
 			}
 		case <-ticker.C:
 			flush()
+		case <-s.commitStop:
+			// Shutdown: take whatever is already queued, flush once, exit.
+			for {
+				select {
+				case u := <-s.commitCh:
+					if cur, exists := latest[u.partition]; !exists || u.offset > cur.offset {
+						latest[u.partition] = u
+					}
+				default:
+					flush()
+					return
+				}
+			}
 		}
 	}
 }

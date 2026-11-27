@@ -78,7 +78,13 @@ func StartHealthCheck(dbMgr *db.DBManager, rtSvc *service.RealtimeService, logge
 
 	logger.Infof("starting health check server on %s", addr)
 	go func() {
-		if err := http.ListenAndServe(addr, nil); err != nil && err != http.ErrServerClosed {
+		srv := &http.Server{
+			Addr: addr,
+			// Only bounds reading request headers; hijacked WebSocket
+			// connections are not affected.
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Errorw("health check server stopped", "error", err)
 		}
 	}()

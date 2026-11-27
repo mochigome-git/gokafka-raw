@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ var (
 )
 
 const cleanupEveryNInserts = 100
+
+var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // StartCacheEviction runs a background goroutine that removes expired
 // entries from socketFlagCache every 5 minutes.
@@ -59,6 +62,14 @@ func StartCacheEviction(ctx context.Context) {
 
 func ringDoorbell(ctx context.Context, pool *pgxpool.Pool, deviceID string, logger *zap.SugaredLogger) {
 	if deviceID == "" {
+		return
+	}
+	// deviceID comes from the Kafka payload and is interpolated into DDL
+	// below (table name, policy literal). Only UUIDs can ever pass the
+	// '::uuid' cast in setupDoorbellTable, so rejecting anything else up
+	// front loses nothing and closes the SQL-injection path.
+	if !uuidRe.MatchString(deviceID) {
+		logger.Warnw("doorbell: device_id is not a UUID, skipping", "device_id", deviceID)
 		return
 	}
 

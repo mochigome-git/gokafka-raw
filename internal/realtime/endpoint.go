@@ -11,6 +11,10 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// wsMaxMessageBytes caps a single inbound WebSocket message (1 MiB is far
+// above any realistic subscribe request).
+const wsMaxMessageBytes = 1 << 20
+
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
 		return true // adjust for prod
@@ -36,8 +40,6 @@ func VerifySupabaseToken(tokenString string) (jwt.MapClaims, error) {
 					return key.RSAPublicKey()
 				case "ES256":
 					return key.ECDSAPublicKey()
-				case "HS256":
-					return []byte("LEGACY_HS256_SECRET"), nil
 				default:
 					return nil, fmt.Errorf("unsupported alg: %s", token.Header["alg"])
 				}
@@ -45,7 +47,7 @@ func VerifySupabaseToken(tokenString string) (jwt.MapClaims, error) {
 		}
 
 		return nil, fmt.Errorf("key not found")
-	})
+	}, jwt.WithValidMethods([]string{"RS256", "ES256"}))
 
 	if err != nil || !token.Valid {
 		return nil, fmt.Errorf("invalid token: %w", err)
@@ -103,6 +105,10 @@ func ServeWS(hub *Hub, dbMgr *db.DBManager, w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Subscribe messages are tiny; cap inbound frames so one client can't
+	// make the server buffer an arbitrarily large message in memory.
+	conn.SetReadLimit(wsMaxMessageBytes)
+
 	client := NewClient(conn, hub, userID, tenantID)
 
 	hub.mu.Lock()
@@ -113,6 +119,11 @@ func ServeWS(hub *Hub, dbMgr *db.DBManager, w http.ResponseWriter, r *http.Reque
 		fmt.Println("Client disconnected:", conn.RemoteAddr())
 		hub.Unsubscribe(client)
 		client.conn.Close()
+		// Unsubscribe (above) removed the client from every room under the
+		// hub lock, so no broadcaster can send on it anymore; closing lets
+		// WritePump's range loop exit instead of leaking one goroutine per
+		// disconnected client.
+		close(client.send)
 	}()
 
 	go client.WritePump()
