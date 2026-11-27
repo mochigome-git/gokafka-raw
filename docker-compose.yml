@@ -1,15 +1,22 @@
 
 services:
   gokafka-raw:
-    image: 717279720802.dkr.ecr.ap-southeast-1.amazonaws.com/pixelsofts/gokafka-raw:latest
+    # Pin a release by setting IMAGE_TAG (e.g. IMAGE_TAG=v1.4.2) in the
+    # server's .env; unset it falls back to :latest exactly as before.
+    image: 717279720802.dkr.ecr.ap-southeast-1.amazonaws.com/pixelsofts/gokafka-raw:${IMAGE_TAG:-latest}
     container_name: gokafka-raw
     env_file:
       - .env
     ports:
       - "8083:8080"
     restart: unless-stopped
+    # The app drains in-flight inserts and flushes Kafka offsets on
+    # SIGTERM; Docker's default 10s would SIGKILL it mid-drain.
+    stop_grace_period: 60s
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      # Requires an image built from this commit or later (older images
+      # don't know --healthcheck). The image has no curl.
+      test: ["CMD", "/app/main", "--healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

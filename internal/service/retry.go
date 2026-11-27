@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -24,6 +25,13 @@ func isRetryable(err error) bool {
 	// (skip) or would just re-check the ledger and skip again anyway
 	// (already processed).
 	if errors.Is(err, db.ErrSkipped) || errors.Is(err, db.ErrAlreadyProcessed) {
+		return false
+	}
+	// Malformed payloads (e.g. job output that isn't a JSON object) fail
+	// the same way every time.
+	var synErr *json.SyntaxError
+	var typErr *json.UnmarshalTypeError
+	if errors.As(err, &synErr) || errors.As(err, &typErr) {
 		return false
 	}
 	var pgErr *pgconn.PgError

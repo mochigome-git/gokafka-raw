@@ -23,7 +23,11 @@ COPY . .
 RUN go build -o main ./cmd/
 
 # --- Stage 2: Runtime ---
-FROM gcr.io/distroless/base-debian11
+# static-debian12 (supported) instead of base-debian11 (end of life). The
+# binary is fully static (CGO_ENABLED=0), so glibc isn't needed; CA
+# certificates are included. :nonroot runs as UID 65532 instead of root —
+# fine, the app only listens on 8080 and writes no files.
+FROM gcr.io/distroless/static-debian12:nonroot
 
 # Copy built binary
 COPY --from=builder /app/main /app/main
@@ -31,6 +35,11 @@ COPY --from=builder /app/main /app/main
 # Working directory and port
 WORKDIR /app
 EXPOSE 8080
+USER nonroot:nonroot
+
+# No curl in distroless: the binary probes its own /health.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["/app/main", "--healthcheck"]
 
 # Run the app
 ENTRYPOINT ["/app/main"]

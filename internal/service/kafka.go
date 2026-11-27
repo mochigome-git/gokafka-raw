@@ -43,11 +43,11 @@ type KafkaService struct {
 
 	// Per-type semaphores.
 	//
-	// IMPORTANT: total workers (currently 4+4+4+3 = 15) should stay
-	// BELOW pgxpool MaxConns in db_manager.go (raise MaxConns to 20+),
-	// otherwise excess workers block inside pool.Exec waiting for a
-	// connection under burst load — a source of intermittent transient
-	// errors. Size these two together, never independently.
+	// NOTE: total workers (4+4+4+3 = 15) exceed pgxpool MaxConns (10,
+	// kept deliberately low: the Supabase limit is 20 and other services
+	// share it). Excess workers simply queue for a connection; inserts
+	// carry no acquire deadline, so this is backpressure, not errors.
+	// Don't raise MaxConns without checking the shared DB budget.
 	telemetrySem chan struct{}
 	realtimeSem  chan struct{}
 	eventSem     chan struct{}
@@ -283,7 +283,7 @@ func (s *KafkaService) queueInserts(msg model.TelemetryMessage, m kafka.Message,
 		s.jobCh <- func() {
 			defer wg.Done()
 			if s.runInsert(ctx, m, "lot", msg.TenantID, msg.MachineID, nil, func() error {
-				return db.InsertLot(ctx, s.DBMgr.Pool(), lotMsg, s.Logger)
+				return db.InsertLot(ctx, s.DBMgr.Pool(), lotMsg, m.Topic, m.Partition, m.Offset, s.Logger)
 			}) {
 				stats.IncrementEvent()
 			}
@@ -316,7 +316,7 @@ func (s *KafkaService) queueInserts(msg model.TelemetryMessage, m kafka.Message,
 			s.realtimeCh <- func() {
 				defer wg.Done()
 				if !s.runInsert(ctx, m, "realtime_metric", msg.TenantID, msg.DeviceID, nil, func() error {
-					return db.InsertRealtimeMetric(ctx, s.DBMgr.Pool(), msg, s.Logger)
+					return db.InsertRealtimeMetric(ctx, s.DBMgr.Pool(), msg, m.Topic, m.Partition, m.Offset, s.Logger)
 				}) {
 					return
 				}

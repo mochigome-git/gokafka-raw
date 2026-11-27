@@ -18,12 +18,12 @@ func setupJWKS(t *testing.T) *ecdsa.PrivateKey {
 		t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding
-	CachedJWKS = &JWKS{Keys: []JSONWebKey{{
+	SetJWKS(&JWKS{Keys: []JSONWebKey{{
 		Kid: "k1", Kty: "EC", Crv: "P-256", Alg: "ES256",
 		X: enc.EncodeToString(priv.X.FillBytes(make([]byte, 32))),
 		Y: enc.EncodeToString(priv.Y.FillBytes(make([]byte, 32))),
-	}}}
-	t.Cleanup(func() { CachedJWKS = nil })
+	}}})
+	t.Cleanup(func() { SetJWKS(nil) })
 	return priv
 }
 

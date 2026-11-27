@@ -8,6 +8,7 @@ import (
 
 	"gokafka-raw/internal/model"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 )
@@ -52,20 +53,9 @@ func InsertTelemetryRaw(ctx context.Context, pool *pgxpool.Pool, msg model.Telem
 	}
 	defer tx.Rollback(ctx) // no-op after a successful Commit
 
-	// Claim this offset in the ledger first. ON CONFLICT DO NOTHING means
-	// a redelivery affects 0 rows — that's our idempotent-skip signal.
-	tag, err := tx.Exec(ctx, `
-        INSERT INTO ingest.processed_offsets (topic, partition, kafka_offset, insert_type)
-        VALUES ($1,$2,$3,'telemetry_raw')
-        ON CONFLICT DO NOTHING
-    `, topic, kafkaPartition, kafkaOffset)
-	if err != nil {
+	// Claim this offset in the ledger first (see claimOffset).
+	if err := claimOffset(ctx, tx, topic, kafkaPartition, kafkaOffset, "telemetry_raw"); err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		// Already processed by a prior attempt — nothing to do. Rollback
-		// (via defer) is harmless since nothing else was written.
-		return ErrAlreadyProcessed
 	}
 
 	_, err = tx.Exec(ctx, `
@@ -93,6 +83,26 @@ func InsertTelemetryRaw(ctx context.Context, pool *pgxpool.Pool, msg model.Telem
 	}
 
 	_ = UpdateDeviceOnline(ctx, pool, msg.DeviceID, logger)
+	return nil
+}
+
+// claimOffset records (topic, partition, offset, insertType) in the
+// ingest.processed_offsets ledger inside tx. Its primary key is exactly
+// those four columns, so each insert type claims independently. Returns
+// ErrAlreadyProcessed on a redelivery (0 rows affected) — the caller's
+// deferred Rollback then discards the transaction, writing nothing.
+func claimOffset(ctx context.Context, tx pgx.Tx, topic string, partition int, offset int64, insertType string) error {
+	tag, err := tx.Exec(ctx, `
+        INSERT INTO ingest.processed_offsets (topic, partition, kafka_offset, insert_type)
+        VALUES ($1,$2,$3,$4)
+        ON CONFLICT DO NOTHING
+    `, topic, partition, offset, insertType)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAlreadyProcessed
+	}
 	return nil
 }
 

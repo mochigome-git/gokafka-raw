@@ -36,6 +36,8 @@ func NewDBManager(ctx context.Context, cfg *config.Config, logger *zap.SugaredLo
 		return nil
 	}
 	poolConfig.ConnConfig.TLSConfig = cfg.CreatePostgresTLSConfig()
+	// Supabase allows 20 connections in total and other services share
+	// them — keep this at 10. Insert workers queue for a connection.
 	poolConfig.MaxConns = 10
 	poolConfig.MinConns = 2
 	poolConfig.MaxConnLifetime = time.Hour

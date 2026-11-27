@@ -3,6 +3,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -45,6 +46,10 @@ type Config struct {
 	KafkaCACert  string
 	KafkaCert    string // optional client cert
 	KafkaKey     string // optional client key
+
+	// WebSocket: comma-separated browser origins allowed to connect.
+	// Empty (default) = allow all, the previous behavior.
+	WSAllowedOrigins []string
 }
 
 func LoadConfig(ctx context.Context) *Config {
@@ -73,15 +78,39 @@ func LoadConfig(ctx context.Context) *Config {
 		KafkaCACert:  os.Getenv("KAFKA_CA_CERT"),
 		KafkaCert:    os.Getenv("KAFKA_CLIENT_CERT"),
 		KafkaKey:     os.Getenv("KAFKA_CLIENT_KEY"),
+
+		WSAllowedOrigins: splitNonEmpty(os.Getenv("WS_ALLOWED_ORIGINS")),
 	}
 
 	// Build DB URL if not provided
 	if cfg.DBURL == "" {
 		cfg.DBURL = fmt.Sprintf(
-			"postgresql://%s:%s@%s:%s/%s?sslmode=verify-full",
-			cfg.DBUser, cfg.DBPassword, cfg.DBHost, cfg.DBPort, cfg.DBName,
+			"postgresql://%s@%s:%s/%s?sslmode=verify-full",
+			userInfo(cfg.DBUser, cfg.DBPassword), cfg.DBHost, cfg.DBPort, cfg.DBName,
 		)
 	}
 
 	return cfg
+}
+
+// userInfo renders "user:password" for the DB URL. Characters such as
+// @ / ? # in the password used to break URL parsing; they are now
+// percent-encoded (the driver decodes them back, so the password the DB
+// sees is unchanged). If a value already contains '%' it is assumed to
+// be pre-encoded and is passed through exactly as before.
+func userInfo(user, password string) string {
+	if strings.Contains(user, "%") || strings.Contains(password, "%") {
+		return user + ":" + password
+	}
+	return url.UserPassword(user, password).String()
+}
+
+func splitNonEmpty(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

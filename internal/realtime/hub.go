@@ -88,8 +88,9 @@ func (h *Hub) broadcastKey(key SubscriptionKey, msg []byte) {
 	}
 }
 
-// IsDeviceAllowed checks if client can subscribe to a device or machine
+// IsDeviceAllowed is the fallback used when a client has no DB manager
+// (tests only). Real connections check ownership in the DB — see
+// Client.allowed / db.DeviceBelongsToTenant.
 func (h *Hub) IsDeviceAllowed(tenantID, deviceID string) bool {
-	// TODO: replace with DB/cache lookup
 	return true
 }

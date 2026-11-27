@@ -27,6 +27,24 @@ func SelectTenantIDByUserID(ctx context.Context, pool *pgxpool.Pool, userID stri
 	return tenantID, nil
 }
 
+// DeviceBelongsToTenant reports whether deviceID is configured for
+// tenantID in public.metric_method_config. Realtime broadcasts are only
+// ever produced for devices configured there for the message's tenant,
+// so this denies only subscriptions that could never receive data.
+func DeviceBelongsToTenant(ctx context.Context, pool *pgxpool.Pool, tenantID, deviceID string) (bool, error) {
+	if !uuidRe.MatchString(deviceID) || !uuidRe.MatchString(tenantID) {
+		return false, nil
+	}
+	var ok bool
+	err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM public.metric_method_config
+			WHERE tenant_id = $1::uuid AND device_id = $2::uuid
+		)
+	`, tenantID, deviceID).Scan(&ok)
+	return ok, err
+}
+
 func UpdateDeviceOnline(ctx context.Context, pool *pgxpool.Pool, deviceID *string, logger *zap.SugaredLogger) error {
 	if deviceID == nil || *deviceID == "" {
 		return nil

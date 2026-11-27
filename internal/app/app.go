@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"os"
 	"os/signal"
@@ -25,7 +26,8 @@ func StartKafkaApp(ctx context.Context, dbMgr *db.DBManager, cfg *config.Config,
 	defer cancel()
 
 	// Resolve which numbered slot this instance should use
-	groupID := buildGroupID("gokafka-consumer", cfg.KafkaBrokers)
+	kafkaTLS := cfg.CreateKafkaTLSConfig()
+	groupID := buildGroupID("gokafka-consumer", cfg.KafkaBrokers, kafkaTLS, logger)
 	logger.Infow("kafka consumer group resolved", "groupID", groupID)
 
 	// Kafka Reader Setup
@@ -40,7 +42,7 @@ func StartKafkaApp(ctx context.Context, dbMgr *db.DBManager, cfg *config.Config,
 		Dialer: &kafka.Dialer{
 			Timeout:   10 * time.Second,
 			DualStack: true,
-			TLS:       cfg.CreateKafkaTLSConfig(),
+			TLS:       kafkaTLS,
 		},
 		Logger:      kafka.LoggerFunc(logger.Debugf),
 		ErrorLogger: kafka.LoggerFunc(logger.Errorf),
@@ -144,15 +146,22 @@ func StartRealtimeApp(ctx context.Context, cfg *config.Config, logger *zap.Sugar
 	return rtSvc, nil
 }
 
+// StartWebsocketApp loads the Supabase JWKS used to verify WebSocket
+// tokens and keeps it fresh. CHANGED: a failed fetch at startup no longer
+// kills the process (which also stopped Kafka ingestion) — it is logged,
+// and the refresher / first WebSocket handshake retry it.
 func StartWebsocketApp(ctx context.Context, cfg *config.Config, logger *zap.SugaredLogger) error {
-	jwksURL := cfg.DBRealtimeURL
-	jwks, err := realtime.FetchJWKS(jwksURL)
-	if err != nil {
-		logger.Fatalw("failed to fetch Supabase JWKS", "error", err)
-		return err
+	realtime.SetAllowedOrigins(cfg.WSAllowedOrigins)
+	if len(cfg.WSAllowedOrigins) > 0 {
+		logger.Infow("WebSocket origin allow-list enabled", "origins", cfg.WSAllowedOrigins)
 	}
 
-	realtime.CachedJWKS = jwks
+	realtime.StartJWKSRefresher(ctx, cfg.DBRealtimeURL, logger)
+
+	if _, err := realtime.FetchJWKS(cfg.DBRealtimeURL); err != nil {
+		logger.Errorw("failed to fetch Supabase JWKS — WebSocket auth unavailable until a refresh succeeds", "error", err)
+		return err
+	}
 
 	logger.Infow("Supabase JWKS fetched successfully")
 	return nil
@@ -166,23 +175,32 @@ func StartWebsocketApp(ctx context.Context, cfg *config.Config, logger *zap.Suga
 // use. NOTE: each slot is an independent consumer group — if more than
 // one slot is active at the same time, each reads the ENTIRE topic
 // independently, so downstream inserts must be idempotent.
-func buildGroupID(base string, brokers []string) string {
+//
+// CHANGED: the group lookup now goes over TLS (same config as the
+// reader). If that fails it falls back to the previous plaintext lookup,
+// so startup behaves exactly as before on brokers that only worked that
+// way. Setting KAFKA_GROUP_ID skips the lookup entirely (recommended).
+func buildGroupID(base string, brokers []string, tlsCfg *tls.Config, logger *zap.SugaredLogger) string {
 	if gid := os.Getenv("KAFKA_GROUP_ID"); gid != "" {
 		return gid
 	}
 
-	conn, err := kafka.Dial("tcp", brokers[0])
-	if err != nil {
-		panic(fmt.Sprintf("buildGroupID: cannot dial broker: %v", err))
-	}
-	defer conn.Close()
-
-	client := &kafka.Client{Addr: conn.RemoteAddr()}
 	ctx := context.Background()
-
-	listResp, err := client.ListGroups(ctx, &kafka.ListGroupsRequest{})
+	listResp, client, err := listGroupsTLS(ctx, brokers[0], tlsCfg)
 	if err != nil {
-		panic(fmt.Sprintf("buildGroupID: failed to list consumer groups: %v", err))
+		logger.Warnw("buildGroupID: TLS group lookup failed, falling back to plaintext", "error", err)
+
+		conn, err := kafka.Dial("tcp", brokers[0])
+		if err != nil {
+			panic(fmt.Sprintf("buildGroupID: cannot dial broker: %v", err))
+		}
+		defer conn.Close()
+
+		client = &kafka.Client{Addr: conn.RemoteAddr()}
+		listResp, err = client.ListGroups(ctx, &kafka.ListGroupsRequest{})
+		if err != nil {
+			panic(fmt.Sprintf("buildGroupID: failed to list consumer groups: %v", err))
+		}
 	}
 
 	prefix := base + "-"
@@ -215,4 +233,24 @@ func buildGroupID(base string, brokers []string) string {
 	}
 
 	return fmt.Sprintf("%s%d", prefix, maxN+1)
+}
+
+func listGroupsTLS(ctx context.Context, broker string, tlsCfg *tls.Config) (*kafka.ListGroupsResponse, *kafka.Client, error) {
+	if tlsCfg == nil {
+		return nil, nil, fmt.Errorf("no TLS config")
+	}
+	client := &kafka.Client{
+		// Hostname (not resolved IP) so the certificate can be verified.
+		Addr:      kafka.TCP(broker),
+		Timeout:   10 * time.Second,
+		Transport: &kafka.Transport{TLS: tlsCfg},
+	}
+	resp, err := client.ListGroups(ctx, &kafka.ListGroupsRequest{})
+	if err == nil && resp.Error != nil {
+		err = resp.Error
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, client, nil
 }

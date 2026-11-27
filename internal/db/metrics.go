@@ -81,14 +81,28 @@ func InsertEventMetric(ctx context.Context, pool *pgxpool.Pool, msg model.EventM
 // Realtime inserts
 // =====================================================================
 
-func InsertRealtimeMetric(ctx context.Context, pool *pgxpool.Pool, msg model.TelemetryMessage, logger *zap.SugaredLogger) error {
+// CHANGED — idempotent: created_at is NOW(), so a redelivered message used
+// to land as a second row. The Kafka offset is now claimed in
+// ingest.processed_offsets in the same transaction.
+func InsertRealtimeMetric(ctx context.Context, pool *pgxpool.Pool, msg model.TelemetryMessage,
+	topic string, kafkaPartition int, kafkaOffset int64, logger *zap.SugaredLogger) error {
 	readings, _ := model.ValidateJSON(msg.Readings)
 	output, _ := model.ValidateJSON(msg.Output)
 	status, _ := model.ValidateJSON(msg.Status)
 	limits, _ := model.ValidateJSON(msg.Limits)
 	energy, _ := model.ValidateJSON(msg.Energy)
 
-	_, err := pool.Exec(ctx, `
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) // no-op after a successful Commit
+
+	if err := claimOffset(ctx, tx, topic, kafkaPartition, kafkaOffset, "realtime_metric"); err != nil {
+		return err
+	}
+
+	_, err = tx.Exec(ctx, `
         INSERT INTO analytics.raw_metrics
             (tenant_id, device_id, lot_id,
              metric_a, metric_b, metric_c,
@@ -115,6 +129,9 @@ func InsertRealtimeMetric(ctx context.Context, pool *pgxpool.Pool, msg model.Tel
 
 	if err != nil {
 		logger.Errorw("failed to insert realtime metric", "error", err)
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 

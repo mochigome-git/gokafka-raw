@@ -6,6 +6,8 @@ import (
 	"gokafka-raw/internal/db"
 	"net/http"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
@@ -15,16 +17,51 @@ import (
 // above any realistic subscribe request).
 const wsMaxMessageBytes = 1 << 20
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true // adjust for prod
-	},
+// allowedOrigins is the browser Origin allow-list (WS_ALLOWED_ORIGINS).
+// Empty = allow every origin, which is the previous behavior.
+var allowedOrigins atomic.Pointer[[]string]
+
+// SetAllowedOrigins sets the Origin allow-list. Entries are compared
+// case-insensitively; "*" allows everything.
+func SetAllowedOrigins(origins []string) {
+	clean := make([]string, 0, len(origins))
+	for _, o := range origins {
+		if o = strings.TrimRight(strings.TrimSpace(o), "/"); o != "" {
+			clean = append(clean, strings.ToLower(o))
+		}
+	}
+	allowedOrigins.Store(&clean)
 }
 
-func VerifySupabaseToken(tokenString string) (jwt.MapClaims, error) {
+func checkOrigin(r *http.Request) bool {
+	list := allowedOrigins.Load()
+	if list == nil || len(*list) == 0 {
+		return true // not configured: unchanged behavior
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		// Non-browser clients (devices, wscat, backend services) don't
+		// send Origin; cross-site hijacking is a browser-only attack.
+		return true
+	}
+	origin = strings.ToLower(strings.TrimRight(origin, "/"))
+	for _, o := range *list {
+		if o == "*" || o == origin {
+			return true
+		}
+	}
+	return false
+}
 
-	if CachedJWKS == nil {
-		return nil, fmt.Errorf("JWKS not loaded")
+var upgrader = websocket.Upgrader{CheckOrigin: checkOrigin}
+
+func VerifySupabaseToken(tokenString string) (jwt.MapClaims, error) {
+	if CurrentJWKS() == nil {
+		// startup fetch may have failed; try once (rate-limited)
+		_, _ = refreshJWKS(false)
+		if CurrentJWKS() == nil {
+			return nil, fmt.Errorf("JWKS not loaded")
+		}
 	}
 
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (any, error) {
@@ -33,20 +70,25 @@ func VerifySupabaseToken(tokenString string) (jwt.MapClaims, error) {
 			return nil, fmt.Errorf("missing kid")
 		}
 
-		for _, key := range CachedJWKS.Keys {
-			if key.Kid == kid {
-				switch token.Header["alg"] {
-				case "RS256":
-					return key.RSAPublicKey()
-				case "ES256":
-					return key.ECDSAPublicKey()
-				default:
-					return nil, fmt.Errorf("unsupported alg: %s", token.Header["alg"])
-				}
+		key, found := findKey(kid)
+		if !found {
+			// Possibly a freshly rotated key: refresh (rate-limited) and retry.
+			if refreshed, _ := refreshJWKS(false); refreshed {
+				key, found = findKey(kid)
 			}
 		}
+		if !found {
+			return nil, fmt.Errorf("key not found")
+		}
 
-		return nil, fmt.Errorf("key not found")
+		switch token.Header["alg"] {
+		case "RS256":
+			return key.RSAPublicKey()
+		case "ES256":
+			return key.ECDSAPublicKey()
+		default:
+			return nil, fmt.Errorf("unsupported alg: %s", token.Header["alg"])
+		}
 	}, jwt.WithValidMethods([]string{"RS256", "ES256"}))
 
 	if err != nil || !token.Valid {
@@ -89,11 +131,9 @@ func ServeWS(hub *Hub, dbMgr *db.DBManager, w http.ResponseWriter, r *http.Reque
 
 	userID := claimString(claims, "sub")
 
-	tenantID, err := db.SelectTenantIDByUserID(
-		context.Background(),
-		dbMgr.Pool(),
-		userID,
-	)
+	lookupCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	tenantID, err := db.SelectTenantIDByUserID(lookupCtx, dbMgr.Pool(), userID)
+	cancel()
 	if err != nil {
 		http.Error(w, "Tenant not found", http.StatusUnauthorized)
 		return
@@ -110,6 +150,7 @@ func ServeWS(hub *Hub, dbMgr *db.DBManager, w http.ResponseWriter, r *http.Reque
 	conn.SetReadLimit(wsMaxMessageBytes)
 
 	client := NewClient(conn, hub, userID, tenantID)
+	client.DBMgr = dbMgr
 
 	hub.mu.Lock()
 	hub.clientSubs[client] = make(map[SubscriptionKey]bool)
@@ -121,8 +162,7 @@ func ServeWS(hub *Hub, dbMgr *db.DBManager, w http.ResponseWriter, r *http.Reque
 		client.conn.Close()
 		// Unsubscribe (above) removed the client from every room under the
 		// hub lock, so no broadcaster can send on it anymore; closing lets
-		// WritePump's range loop exit instead of leaking one goroutine per
-		// disconnected client.
+		// WritePump exit instead of leaking one goroutine per client.
 		close(client.send)
 	}()
 

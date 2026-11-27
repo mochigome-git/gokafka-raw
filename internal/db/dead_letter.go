@@ -23,6 +23,18 @@ type DeadLetter struct {
 	LastError   string
 }
 
+// maxLoggedPayload caps the payload copied into the CRITICAL log line so
+// one oversized message can't flood the log. Normal telemetry messages
+// are far smaller and are still logged in full.
+const maxLoggedPayload = 64 << 10
+
+func truncate(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[:n]) + "…[truncated]"
+}
+
 // InsertDeadLetter is the last line of defense — if even this insert
 // fails, the caller logs the full payload so it at least lands in the
 // log stream. Uses ON CONFLICT DO NOTHING keyed on (topic, partition,
@@ -47,7 +59,8 @@ func InsertDeadLetter(ctx context.Context, pool *pgxpool.Pool, dl DeadLetter, lo
 			"error", err,
 			"topic", dl.Topic, "partition", dl.Partition, "offset", dl.KafkaOffset,
 			"insert_type", dl.InsertType, "last_error", dl.LastError,
-			"raw_payload", string(dl.RawPayload))
+			"raw_payload_bytes", len(dl.RawPayload),
+			"raw_payload", truncate(dl.RawPayload, maxLoggedPayload))
 		return err
 	}
 	logger.Warnw("message dead-lettered",
