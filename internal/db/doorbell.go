@@ -195,18 +195,25 @@ func setupDoorbellTable(ctx context.Context, pool *pgxpool.Pool, tableName, safe
 	}
 	logger.Infow("doorbell: RLS ok", "table", tableName)
 
-	pubSQL := fmt.Sprintf(`
+	// Doorbell tables are delivered via Realtime Broadcast (realtime.send from a
+	// DB trigger), not postgres_changes. Do NOT add them to supabase_realtime:
+	// that makes the WAL poller decode them again. The CREATE TABLE event
+	// trigger normally attaches the broadcast trigger; call it here as well so
+	// pre-existing tables are covered. Skipped if the function isn't deployed.
+	bcSQL := fmt.Sprintf(`
         DO $$
         BEGIN
-            ALTER PUBLICATION supabase_realtime ADD TABLE %s;
-        EXCEPTION WHEN duplicate_object THEN NULL;
+            IF to_regprocedure('device.attach_doorbell_broadcast(text)') IS NOT NULL THEN
+                PERFORM device.attach_doorbell_broadcast('realtime_%s');
+            END IF;
         END
         $$;
-    `, tableName)
-	if _, err := pool.Exec(ctx, pubSQL); err != nil {
-		return fmt.Errorf("add to publication: %w", err)
+    `, safeDeviceID)
+	if _, err := pool.Exec(ctx, bcSQL); err != nil {
+		logger.Warnw("doorbell: attach broadcast trigger failed", "table", tableName, "err", err)
+	} else {
+		logger.Infow("doorbell: broadcast trigger ok", "table", tableName)
 	}
-	logger.Infow("doorbell: publication ok", "table", tableName)
 
 	logger.Infow("doorbell table set up", "table", tableName)
 	return nil
