@@ -56,7 +56,14 @@ func (r *RealtimeService) CreateRealtimeClient(projectURL, apiKey string) error 
 	return nil
 }
 
-// StartConfigWatcher subscribes to realtime table changes + polling fallback.
+// StartConfigWatcher keeps the metric configs fresh.
+//
+// It re-reads the config table every ConfigPollSeconds (default 10 s) and
+// pushes the result to listeners. Subscribing to postgres_changes on top of
+// that is opt-in (SUPABASE_CONFIG_WATCH=postgres_changes): any
+// postgres_changes subscriber keeps Supabase Realtime's WAL poller running,
+// which was the largest consumer of database time, and the table rarely
+// changes.
 func (r *RealtimeService) StartConfigWatcher(ctx context.Context) error {
 	if r.client == nil {
 		return errors.New("realtime client not initialized")
@@ -72,9 +79,13 @@ func (r *RealtimeService) StartConfigWatcher(ctx context.Context) error {
 		time.Sleep(5000 * time.Millisecond)
 	}
 
-	// ── Polling fallback every 30s ────────────────────────────────────────
+	// ── Polling ──────────────────────────────────────────────────────────
+	pollEvery := time.Duration(r.cfg.ConfigPollSeconds) * time.Second
+	if pollEvery <= 0 {
+		pollEvery = 10 * time.Second
+	}
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(pollEvery)
 		defer ticker.Stop()
 		for {
 			select {
@@ -103,7 +114,12 @@ func (r *RealtimeService) StartConfigWatcher(ctx context.Context) error {
 		}
 	}()
 
-	// ── Realtime websocket (primary) ──────────────────────────────────────
+	if r.cfg.ConfigWatchMode != "postgres_changes" {
+		r.logger.Infow("config watcher: polling only", "every", pollEvery.String(), "table", table)
+		return nil
+	}
+
+	// ── Realtime postgres_changes (opt-in) ───────────────────────────────
 	return r.client.ListenToPostgresChanges(supabase_realtime.PostgresChangesOptions{
 		Schema: schema,
 		Table:  table,

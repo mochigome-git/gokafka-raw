@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -40,6 +41,14 @@ type Config struct {
 	DBSupabaseKey     string
 	DBRealtimeURL     string
 
+	// How metric config changes are picked up:
+	//   "poll" (default)    re-read the config table every ConfigPollSeconds
+	//   "postgres_changes"  also subscribe to Realtime postgres_changes
+	//                       (keeps the Supabase Realtime WAL poller running;
+	//                       the table must be in supabase_realtime)
+	ConfigWatchMode   string
+	ConfigPollSeconds int
+
 	// Kafka
 	KafkaBrokers []string
 	KafkaTopic   string
@@ -72,6 +81,9 @@ func LoadConfig(ctx context.Context) *Config {
 		DBForeignKeyCheck: os.Getenv("SUPABASE_FOREIGN_KEY_CHECK"),
 		DBSupabaseKey:     os.Getenv("SUPABASE_KEY"),
 		DBRealtimeURL:     os.Getenv("SUPABASE_URL"),
+
+		ConfigWatchMode:   envOr("SUPABASE_CONFIG_WATCH", "poll"),
+		ConfigPollSeconds: envIntOr("SUPABASE_CONFIG_POLL_SECONDS", 10),
 
 		KafkaBrokers: strings.Split(os.Getenv("KAFKA_BROKER"), ","),
 		KafkaTopic:   os.Getenv("KAFKA_TOPIC"),
@@ -113,4 +125,18 @@ func splitNonEmpty(s string) []string {
 		}
 	}
 	return out
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envIntOr(key string, def int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key))); err == nil && n > 0 {
+		return n
+	}
+	return def
 }
