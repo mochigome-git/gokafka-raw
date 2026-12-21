@@ -45,7 +45,7 @@ func InsertDeadLetter(ctx context.Context, pool *pgxpool.Pool, dl DeadLetter, lo
 		INSERT INTO ingest.dead_letters
 			(topic, partition, kafka_offset, tenant_id, device_id, job_ref,
 			 insert_type, raw_payload, last_error)
-		VALUES ($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$9)
+		VALUES ($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8,$9)
 		ON CONFLICT (topic, partition, kafka_offset, insert_type) DO UPDATE SET
 			last_error = EXCLUDED.last_error,
 			failed_at  = now()
