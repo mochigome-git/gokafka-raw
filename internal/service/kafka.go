@@ -291,6 +291,38 @@ func (s *KafkaService) queueInserts(msg model.TelemetryMessage, m kafka.Message,
 		return
 	}
 
+	if msg.Kind != nil && *msg.Kind == "inspection_lot" {
+		// One row per lot in production.inspection_lot, updated in place
+		// when the machine's lot list row is amended (e.g. lot renamed).
+		// The post also goes to telemetry_raw, which keeps every version.
+		if _, err := db.ParseInspectionLot(msg); err != nil {
+			s.Logger.Warnw("bad inspection_lot post — dead-lettering", "error", err,
+				"tenant_id", msg.TenantID, "device_id", msg.DeviceID,
+				"partition", m.Partition, "offset", m.Offset)
+			s.deadLetter(m, "inspection_lot", msg.TenantID, msg.DeviceID, nil, err)
+			return
+		}
+		wg.Add(1)
+		s.telemetryCh <- func() {
+			defer wg.Done()
+			if s.runInsert(ctx, m, "telemetry_raw", msg.TenantID, msg.DeviceID, nil, func() error {
+				return db.InsertTelemetryRaw(ctx, s.DBMgr.Pool(), msg, m.Topic, m.Partition, m.Offset, s.Logger)
+			}) {
+				stats.IncrementTelemetry()
+			}
+		}
+		wg.Add(1)
+		s.jobCh <- func() {
+			defer wg.Done()
+			if s.runInsert(ctx, m, "inspection_lot", msg.TenantID, msg.DeviceID, nil, func() error {
+				return db.UpsertInspectionLot(ctx, s.DBMgr.Pool(), msg, s.Logger)
+			}) {
+				stats.IncrementEvent()
+			}
+		}
+		return
+	}
+
 	s.mu.RLock()
 	configs := make([]config.MetricConfig, len(s.MetricConfigs))
 	copy(configs, s.MetricConfigs)
