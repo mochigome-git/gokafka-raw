@@ -291,6 +291,39 @@ func (s *KafkaService) queueInserts(msg model.TelemetryMessage, m kafka.Message,
 		return
 	}
 
+	if msg.Kind != nil && *msg.Kind == "external_lot" {
+		// One row per lot in production.external_lot (lots from an outside
+		// lot list, e.g. the FUTEC inspection machine), updated in place
+		// when the source amends the lot (e.g. renamed).
+		// The post also goes to telemetry_raw, which keeps every version.
+		if _, err := db.ParseExternalLot(msg); err != nil {
+			s.Logger.Warnw("bad external_lot post — dead-lettering", "error", err,
+				"tenant_id", msg.TenantID, "device_id", msg.DeviceID,
+				"partition", m.Partition, "offset", m.Offset)
+			s.deadLetter(m, "external_lot", msg.TenantID, msg.DeviceID, nil, err)
+			return
+		}
+		wg.Add(1)
+		s.telemetryCh <- func() {
+			defer wg.Done()
+			if s.runInsert(ctx, m, "telemetry_raw", msg.TenantID, msg.DeviceID, nil, func() error {
+				return db.InsertTelemetryRaw(ctx, s.DBMgr.Pool(), msg, m.Topic, m.Partition, m.Offset, s.Logger)
+			}) {
+				stats.IncrementTelemetry()
+			}
+		}
+		wg.Add(1)
+		s.jobCh <- func() {
+			defer wg.Done()
+			if s.runInsert(ctx, m, "external_lot", msg.TenantID, msg.DeviceID, nil, func() error {
+				return db.UpsertExternalLot(ctx, s.DBMgr.Pool(), msg, s.Logger)
+			}) {
+				stats.IncrementEvent()
+			}
+		}
+		return
+	}
+
 	s.mu.RLock()
 	configs := make([]config.MetricConfig, len(s.MetricConfigs))
 	copy(configs, s.MetricConfigs)
