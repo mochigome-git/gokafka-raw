@@ -34,6 +34,13 @@ func InsertTelemetryRaw(ctx context.Context, pool *pgxpool.Pool, msg model.Telem
 		logger.Warnw("skipping telemetry_raw insert: empty tenant_id", "device_id", msg.DeviceID)
 		return ErrSkipped
 	}
+	if msg.DeviceID == nil || *msg.DeviceID == "" {
+		// telemetry_raw.device_id is NOT NULL: a post without a device
+		// (e.g. a vacuum-engine heartbeat sent before it knows its device)
+		// can never insert. Skip it instead of dead-lettering every one.
+		logger.Debugw("skipping telemetry_raw insert: empty device_id", "tenant_id", msg.TenantID)
+		return ErrSkipped
+	}
 
 	readings, _ := model.ValidateJSON(msg.Readings)
 	output, _ := model.ValidateJSON(msg.Output)
