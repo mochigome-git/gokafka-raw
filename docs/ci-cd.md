@@ -27,8 +27,8 @@ git push origin v1.0.10
 | Device runs | It gets |
 |---|---|
 | `:stable` (or `:latest`) | every new release, when you push a `v*` tag |
-| `:v1.1` | patch releases of 1.1 only (1.1.26, 1.1.27…), never 1.2 |
-| `:v1.1.25` | exactly that build, forever |
+| `:v1.0` | patch releases of 1.0 only (1.0.10, 1.0.11…), never 1.1 |
+| `:v1.0.10` | exactly that build, forever |
 | `:edge` | every commit on `main` (test devices only) |
 
 A moving tag only takes effect when the device pulls again. The original
