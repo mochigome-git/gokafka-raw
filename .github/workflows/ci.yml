@@ -1,0 +1,145 @@
+name: CI
+
+# Tests run on every push and PR.
+# Images are built for every run (so a broken Dockerfile fails the PR) but only
+# pushed for:
+#   - push to main   -> :sha-<short sha>  and the moving tag :edge
+#   - push of tag v* -> :v1.2.3, the moving :v1.2, :stable and :latest
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: public.ecr.aws/pixelsofts/gokafka-raw
+  ECR_PUBLIC_REPO: gokafka-raw
+  # ECR Public's API only lives in us-east-1, whatever region you deploy to.
+  ECR_PUBLIC_REGION: us-east-1
+  # How many :sha-* images to keep in ECR Public. Release (v*) images are never pruned.
+  KEEP_SHA_IMAGES: "20"
+
+jobs:
+  test:
+    name: go vet / go test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  image:
+    name: Build image (amd64 + arm64)
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the job request an OIDC token for AWS
+    env:
+      PUSH: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # stable/latest are set explicitly below and skip pre-releases (v1.2.0-rc1)
+          flavor: latest=false
+          tags: |
+            type=sha,prefix=sha-,format=short,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=edge,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern=v{{major}}.{{minor}}
+            type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=ref,event=pr
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Configure AWS credentials (OIDC)
+        if: env.PUSH == 'true'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.ECR_PUBLIC_REGION }}
+
+      - name: Log in to ECR Public
+        if: env.PUSH == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          registry-type: public
+
+      - name: Build${{ env.PUSH == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Single manifest list per tag; keeps the ECR Public image list clean.
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        if: env.PUSH == 'true'
+        run: |
+          {
+            echo "### Pushed"
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ECR Public has no lifecycle policies, so prune old commit images here.
+      # Only images whose tags are ALL sha-* are candidates; anything carrying
+      # edge, latest or a v* tag is kept.
+      - name: Prune old sha-* images
+        if: env.PUSH == 'true' && github.ref == 'refs/heads/main'
+        run: |
+          aws ecr-public describe-images \
+            --region "$ECR_PUBLIC_REGION" \
+            --repository-name "$ECR_PUBLIC_REPO" \
+            --output json > images.json
+
+          jq -r --argjson keep "$KEEP_SHA_IMAGES" '
+            .imageDetails
+            | map(select((.imageTags // []) as $t
+                         | ($t | length) > 0 and ($t | all(startswith("sha-")))))
+            | sort_by(.imagePushedAt) | reverse
+            | .[$keep:] | .[].imageDigest
+          ' images.json > old.txt
+
+          n=$(wc -l < old.txt)
+          echo "Deleting $n old sha-* image(s), keeping newest $KEEP_SHA_IMAGES"
+          # batch-delete-image takes at most 100 ids per call
+          split -l 100 old.txt chunk_ || true
+          for f in chunk_*; do
+            [ -s "$f" ] || continue
+            ids=$(sed 's/^/imageDigest=/' "$f" | tr '\n' ' ')
+            # shellcheck disable=SC2086
+            aws ecr-public batch-delete-image \
+              --region "$ECR_PUBLIC_REGION" \
+              --repository-name "$ECR_PUBLIC_REPO" \
+              --image-ids $ids --output text --query 'failures' || true
+          done
